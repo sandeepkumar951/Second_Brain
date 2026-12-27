@@ -16,8 +16,8 @@
    depends on the page being alive.
 ============================================================ */
 
-const SW_VERSION  = 'v244';
-const CACHE_NAME  = 'sandy-brain-proto-v244';
+const SW_VERSION  = 'v246';
+const CACHE_NAME  = 'sandy-brain-proto-v246';
 const NOTIF_STORE = 'ssb-notif-state-v1';
 const ASSETS      = ['./', 'manifest.json'];
 
@@ -193,13 +193,20 @@ self.addEventListener('fetch', event => {
 const LEDGER_URL = 'https://ssb.local/fired-today';
 
 async function ledgerRead() {
-  try {
-    const c = await caches.open(NOTIF_STORE);
-    const r = await c.match(LEDGER_URL);
-    if (!r) return { day: '', tags: {} };
-    const o = await r.json();
-    return (o && typeof o === 'object') ? { day: o.day || '', tags: o.tags || {} } : { day: '', tags: {} };
-  } catch (e) { return { day: '', tags: {} }; }
+  /* bad = could not be read just now (tried twice), corrupt = readable but damaged */
+  for (let i = 0; i < 2; i++) {
+    try {
+      const c = await caches.open(NOTIF_STORE);
+      const r = await c.match(LEDGER_URL);
+      if (!r) return { day: '', tags: {} };
+      const txt = await r.text();
+      let o = null;
+      try { o = JSON.parse(txt); } catch (e) {}
+      if (!np221Plain(o) || (o.tags && !np221Plain(o.tags))) return { day: '', tags: {}, bad: true, corrupt: true };
+      return { day: o.day || '', tags: o.tags || {}, lost: o.lost === true };
+    } catch (e) { if (!i) await new Promise(r => setTimeout(r, 300)); }
+  }
+  return { day: '', tags: {}, bad: true };
 }
 
 async function ledgerWrite(o) {
@@ -208,7 +215,8 @@ async function ledgerWrite(o) {
     await c.put(LEDGER_URL, new Response(JSON.stringify(o), {
       headers: { 'Content-Type': 'application/json' }
     }));
-  } catch (e) {}
+    return true;
+  } catch (e) { return false; }
 }
 
 /* Small ring buffer of wake-ups. Purely diagnostic, but it is the only
@@ -283,15 +291,25 @@ function fireOnce(tag, title, body, opt) {
 async function fireOnceLocked(tag, title, body, opt) {
   opt = opt || {};
   const today = dayKey();
+  /* v246: if the record of today's alerts cannot be read or saved, hold: a missed
+     alert is better than the same one again. A lost record starts fresh tomorrow. */
+  const heldLedger = () => { if (opt.np && opt.np.stats) { opt.np.stats.unknown = true; opt.np.stats.ledgerBad = true; } return null; };
   const led = await ledgerRead();
-  if (led.day !== today) { led.day = today; led.tags = {}; }
+  if (led.bad) { if (led.corrupt) await ledgerWrite({ day: today, tags: {}, lost: true }); return heldLedger(); }
+  if (led.day !== today) { led.day = today; led.tags = {}; led.lost = false; }
+  if (led.lost) return heldLedger();
   if (led.tags[tag]) return false;
   /* v221: held alerts are not ledgered, so they can still fire later inside their normal window */
   const np221Why = await np221Gate(opt.gateTag || tag, opt.np);
-  if (np221Why) { if (opt.np && opt.np.stats) { opt.np.stats.muted++; opt.np.stats.last = np221Why; if (np221Why === 'unknown') opt.np.stats.unknown = true; } return np221Why === 'unknown' ? null : 0; }
+  if (np221Why) { if (opt.np && opt.np.stats) { opt.np.stats.muted++; opt.np.stats.last = np221Why; opt.np.stats.lastCat = NP221.category(opt.gateTag || tag); if (np221Why !== 'unknown') opt.np.stats.offN = (opt.np.stats.offN || 0) + 1; if (np221Why === 'unknown') opt.np.stats.unknown = true; } return np221Why === 'unknown' ? null : 0; }
   title = capText(title, TITLE_MAX);
   body = capText(body, BODY_MAX);
   const acts = Array.isArray(opt.actions) ? opt.actions.slice(0, 2) : [];
+  /* marked as sent BEFORE it is shown, so a failed save can never cause a repeat;
+     taken back if the show itself fails, so the next check can try again */
+  const firedAt = Date.now(), marked = [tag].concat(Array.isArray(opt.also) ? opt.also : []).filter(x => !led.tags[x]);
+  marked.forEach(x => { led.tags[x] = firedAt; });
+  if (!(await ledgerWrite(led))) return heldLedger();
   try {
     const o = {
       body: body || '',
@@ -309,12 +327,7 @@ async function fireOnceLocked(tag, title, body, opt) {
     if (!opt.silent) o.vibrate = [90, 50, 90];
     if (acts.length) o.actions = acts;
     await self.registration.showNotification(title, o);
-  } catch (e) { return null; }
-  const firedAt = Date.now();
-  (Array.isArray(opt.also) ? opt.also : []).forEach(t => { if (!led.tags[t]) led.tags[t] = firedAt; });
-  /* mark fired only AFTER a successful show, so a transient show failure retries on the next wake instead of burning the tag for the whole day */
-  led.tags[tag] = firedAt;
-  await ledgerWrite(led);
+  } catch (e) { marked.forEach(x => { delete led.tags[x]; }); await ledgerWrite(led); if (opt.np && opt.np.stats) opt.np.stats.showFail = true; return null; }
   /* a real notification is now visible, so an old quiet keep-alive can go */
   await closeKeepalive();
   /* tell any live page so its in-app toast + ledger stay in step */
@@ -328,18 +341,44 @@ async function fireOnceLocked(tag, title, body, opt) {
 /* ============================================================
    3. DATA (Firebase RTDB REST -- no SDK needed inside a SW)
 ============================================================ */
-async function getJSON(path, failures) {
-  let t;
-  try {
-    const ctl = new AbortController();
-    t = setTimeout(() => ctl.abort(), 8000);
-    const res = await fetch(DB_URL + '/' + path + '.json', {
-      signal: ctl.signal, cache: 'no-store'
-    });
-    if (!res.ok) throw new Error('Reminder read HTTP ' + res.status);
-    return await res.json();
-  } catch (e) { if (failures) failures.push(path); return null; }
-  finally { clearTimeout(t); }
+/* v246: every read gets three tries. Each failed read is kept as
+   {read, why, code, tries, ms} so a held alert can always say why.
+   why = offline | network | timeout | http | bad-data | app */
+const READ_TIMEOUT_MS = [8000, 10000, 12000];
+const READ_PAUSE_MS   = [1000, 3000];
+function errText(e) { return String((e && e.message) || e || 'unknown').replace(/\s+/g, ' ').slice(0, 80); }
+function readWhy(e, stage, late) {
+  if (late) return { why: 'timeout' };
+  if (e && e.http) return { why: 'http', code: e.http };
+  if (stage === 'body' && e && e.name === 'SyntaxError') return { why: 'bad-data' };
+  if (e && e.shape) return { why: 'bad-data' };
+  if (stage === 'start') return { why: 'app', code: errText(e) };
+  return { why: self.navigator && self.navigator.onLine === false ? 'offline' : 'network' };
+}
+let _quickReads = false;   /* v246: re-checks inside one push use a single try each */
+async function getJSON(path, failures, name, needObject) {
+  const t0 = Date.now(), first = [], most = _quickReads ? 1 : READ_TIMEOUT_MS.length;
+  for (let i = 0; i < most; i++) {
+    if (i) await new Promise(r => setTimeout(r, READ_PAUSE_MS[i - 1]));
+    let t, late = false, stage = 'start';
+    try {
+      const ctl = new AbortController();
+      t = setTimeout(() => { late = true; ctl.abort(); }, READ_TIMEOUT_MS[i]);
+      stage = 'fetch';
+      const res = await fetch(DB_URL + '/' + path + '.json', {
+        signal: ctl.signal, cache: 'no-store'
+      });
+      if (!res.ok) { const x = new Error('Reminder read HTTP ' + res.status); x.http = res.status; throw x; }
+      stage = 'body';
+      const v = await res.json();
+      if (needObject && v !== null && !np221Plain(v)) { const x = new Error('unexpected data'); x.shape = true; throw x; }
+      if (first.length && failures) (failures.recovered = failures.recovered || []).push(Object.assign({ read: name || path, tries: i + 1 }, first[0]));
+      return v;
+    } catch (e) { first.push(readWhy(e, stage, late)); }
+    finally { clearTimeout(t); }
+  }
+  if (failures) failures.push(Object.assign({ read: name || path, tries: first.length, ms: Date.now() - t0 }, first[first.length - 1]));
+  return null;
 }
 
 /* ============================================================
@@ -912,15 +951,15 @@ function lpEnvelope(raw) {
 /* {state:'ok'|'missing'|'invalid'|'read-failed', session, sum}; sum is the engine summary of the ACTIVE session or null */
 async function lpRead(nowMs) {
   const f = [];
-  const raw = await getJSON(LP_PATH, f);
-  if (f.length) return { state: 'read-failed', session: null, sum: null };
+  const raw = await getJSON(LP_PATH, f, 'pool');
+  if (f.length) return { state: 'read-failed', session: null, sum: null, fails: f };
   const e = lpEnvelope(raw);
-  e.session = null; e.sum = null;
+  e.session = null; e.sum = null; e.fails = f;
   if (e.state !== 'ok') return e;
   try {
     const s = LPE.getActive(e.root);
     if (s && s.status === 'active') { e.session = s; e.sum = LPE.summary(s, nowMs); }
-  } catch (x) { return { state: 'invalid', why: 'summary', session: null, sum: null }; }
+  } catch (x) { return { state: 'invalid', why: 'summary', session: null, sum: null, fails: f }; }
   return e;
 }
 function lpHHMM(ms) {
@@ -1015,14 +1054,14 @@ let _np221Mem = null, _np221Q = Promise.resolve();
 
 function np221Plain(x) { return !!x && typeof x === 'object' && !Array.isArray(x); }
 /* a successful read of a non-object is not "missing": it must not yield default switches */
-function np221Pack(toggles, daily, ok, readAt) {
+function np221Pack(toggles, daily, ok, readAt, dailyUnknown) {
   const t = {};
   if (toggles != null && !np221Plain(toggles)) ok = false;
   if (daily != null && !np221Plain(daily)) ok = false;
   if (np221Plain(toggles))
     NP221_KEYS.forEach(k => { if (toggles[k] !== undefined && toggles[k] !== null) t[k] = toggles[k]; });
   return {
-    ok: !!ok, toggles: t, readAt: readAt || Date.now(),
+    ok: !!ok, toggles: t, readAt: readAt || Date.now(), dailyUnknown: !!dailyUnknown,
     daily: { wtReminderEnabled: np221Plain(daily) ? daily.wtReminderEnabled : undefined },
     stats: { muted: 0, last: '' }
   };
@@ -1030,10 +1069,13 @@ function np221Pack(toggles, daily, ok, readAt) {
 async function np221Inputs() {
   const f = [], readAt = Date.now(), today = dayKey();
   const [tg, wt] = await Promise.all([
-    getJSON(DB_ROOT + '/lists/toggles', f),
-    getJSON(DB_ROOT + '/daily_' + today + '/wtReminderEnabled', f)
+    getJSON(DB_ROOT + '/lists/toggles', f, 'toggles', true),
+    getJSON(DB_ROOT + '/daily_' + today + '/wtReminderEnabled', f, 'daily')
   ]);
-  return np221Pack(tg, { wtReminderEnabled: wt === null ? undefined : wt }, !f.length, readAt);
+  const has = k => f.some(x => x.read === k);
+  const np = np221Pack(tg, { wtReminderEnabled: wt === null ? undefined : wt }, !has('toggles'), readAt, has('daily'));
+  np.fails = f;
+  return np;
 }
 function np221Same(a, b) {
   const st = x => x && typeof x === 'object' ? '{' + Object.keys(x).sort().map(k => k + ':' + st(x[k])).join(',') + '}' : JSON.stringify(x);
@@ -1186,7 +1228,14 @@ async function np221Policy(np) {
   Object.keys(pick).forEach(k => { if (pick[k].v === null || pick[k].v === undefined) delete t[k]; else t[k] = pick[k].v; });
   try {
     const p = NP221.normalize(t, np.daily);
-    return p && typeof p === 'object' ? p : null;
+    if (!p || typeof p !== 'object') return null;
+    /* v246: "Reminder alerts" never saved on its own falls back to today's record.
+       If that read failed the switch is unknown; if there is no record yet it counts as off. */
+    if (t.sw2 === undefined || t.sw2 === null) {
+      if (np.dailyUnknown) p.remUnknown = true;
+      else if (np.daily.wtReminderEnabled === undefined || np.daily.wtReminderEnabled === null) p.remDay = true;
+    }
+    return p;
   } catch (e) { return null; }
 }
 /* '' = allowed, else 'unknown' | 'quiet' | 'off' */
@@ -1196,6 +1245,7 @@ async function np221Gate(tag, np) {
   const now = new Date();
   try {
     if (NP221.quiet(p, now)) return 'quiet';
+    if (p.remUnknown && NP221.category(tag) === 'reminders') return 'unknown';
     return NP221.allows(tag, p, now) === true ? '' : 'off';
   } catch (e) { return 'unknown'; }
 }
@@ -1215,7 +1265,9 @@ function np221Result(r, np) {
   return { shown: false, reason: (np && np.stats && np.stats.last) || 'unknown' };
 }
 const NP221_BROWSER_NOTE = ' The browser requires a visible notice for every background push.';
-async function np221Status(n, np) {
+async function np221Status(n, np, info) {
+  /* v246: say what failed and when, the same words as Settings > Notifications */
+  if (info && info.say && (info.res !== 'ok' || n < 0)) return 'Checked at ' + t12(lpHHMM(Date.now())) + '. ' + info.say;
   if (n < 0 || !np) return 'Could not check reminders, so alerts were held. Open the app when online.';
   const p = await np221Policy(np);
   if (!p || np.stats.unknown) return 'Could not read alert settings, so alerts were held.';
@@ -1223,6 +1275,7 @@ async function np221Status(n, np) {
   if (NP221.quiet(p, new Date()))
     return p.quiet.start === p.quiet.end ? 'Quiet hours are on all day, so alerts are held.'
                                          : 'Quiet hours until ' + t12(p.quiet.end) + ', so alerts are held.';
+  if (np.stats.muted && p.remDay && np.stats.last === 'off' && np.stats.lastCat === 'reminders') return 'An alert was due, but Reminder alerts are not on for today until you open the app.';
   if (np.stats.muted) return 'An alert that was due is switched off in Settings.';
   if (!p.water && !p.reminders && !p.study && !p.weekly) return 'All alert types are off in Settings.';
   return 'Nothing due right now.';
@@ -1338,10 +1391,30 @@ function minToHHMM(t) {
   const hh = Math.floor(t / 60), mm = t % 60;
   return String(hh).padStart(2, '0') + ':' + String(mm).padStart(2, '0');
 }
+/* v246: normally an alert is dropped once it is more than 30 minutes old. When a
+   check failed while it was due, the next check that works may still send it, up to
+   LATE_MAX minutes after its time. Everything else (done, sent, switched off, quiet
+   hours) is judged as usual. */
+const LATE_MAX = 60;
+let _held = {};   /* per read: [from, to] times it failed, only while it is still failing in the latest checks */
+function lateOk(d, reads) {
+  if (!(d > WINDOW_MIN && d <= LATE_MAX)) return false;
+  const now = Date.now(), due = now - now % 60000 - d * 60000, closed = due + (WINDOW_MIN + 1) * 60000;   /* the normal 30 minutes */
+  return ['toggles'].concat(reads).some(k => (_held[k] || []).some(x => x[0] < closed && x[1] >= due));
+}
+async function heldSince() {
+  const a = await checkLogRead(), out = {}, open = { toggles: 1, config: 1, daily: 1, health: 1 };
+  for (let i = a.length - 1; i >= 0; i--) {
+    const f = (a[i] && Array.isArray(a[i].fails) ? a[i].fails : []).map(x => x && x.read);
+    Object.keys(open).forEach(k => { if (f.indexOf(k) < 0) delete open[k]; else (out[k] = out[k] || []).push([+a[i].at || 0, +a[i].to || +a[i].at || 0]); });
+    if (!Object.keys(open).length) break;
+  }
+  return out;
+}
 function isDue(nowMin, hhmm) {
   if (!/^\d\d:\d\d$/.test(String(hhmm))) return false;
   const d = nowMin - hhmmToMin(hhmm);
-  return d >= 0 && d <= WINDOW_MIN;
+  return d >= 0 && d <= WINDOW_MIN || lateOk(d, ['health', 'daily']);
 }
 /* Second call: the same item again ~30 min after its time, but only if it
    is STILL not ticked off in Firebase (every caller filters done items
@@ -1421,7 +1494,7 @@ function andList(a, max) {
 function tShort(hhmm) { return t12(hhmm).replace(/ [AP]M$/, ''); }
 function doneLabel(n) { return n <= 1 ? 'Done' : n === 2 ? 'Both done' : 'All done'; }
 function minsSince(nowMin, hhmm) { return nowMin - hhmmToMin(hhmm); }
-function inFirst(nowMin, hhmm) { const d = minsSince(nowMin, hhmm); return d >= 0 && d <= WINDOW_MIN; }
+function inFirst(nowMin, hhmm) { const d = minsSince(nowMin, hhmm); return d >= 0 && d <= WINDOW_MIN || lateOk(d, ['config', 'daily']); }
 /* v195: the repeat is timed from when the first notification was really
    shown (ledger time), not from the scheduled time. firstAt 1 = v194 ledger
    entry without a time: falls back to the old scheduled-time window. */
@@ -1433,7 +1506,7 @@ function retryDue(nowMs, nowMin, hhmm, firstAt) {
 /* first call window: sticky items (they get a repeat) may still get their
    FIRST notification late, up to RETRY_MAX, instead of only the repeat */
 function firstDue(nowMin, hhmm, sticky) {
-  const d = minsSince(nowMin, hhmm); return d >= 0 && d <= (sticky ? RETRY_MAX : WINDOW_MIN);
+  const d = minsSince(nowMin, hhmm); return d >= 0 && d <= (sticky ? RETRY_MAX : WINDOW_MIN) || lateOk(d, ['config', 'daily']);
 }
 function okTime(t) { return /^([01]\d|2[0-3]):[0-5]\d$/.test(String(t || '')); }
 function asList(v) { return Array.isArray(v) ? v.filter(Boolean) : (v && typeof v === 'object' ? Object.values(v).filter(Boolean) : []); }
@@ -1502,6 +1575,134 @@ function snoozeAdd(n, mins) {
   });
 }
 
+/* ============================================================
+   4y. v246 CHECK LOG -- the last 20 alert checks on this device,
+   in plain words, shown in Settings > Notifications.
+   Repeats of the same quiet result while the app is open are
+   counted on one line, so they cannot push a real failure out.
+============================================================ */
+const CHECKLOG_URL = 'https://ssb.local/check-log';
+const CHECKLOG_MAX = 20;
+const RECHECK_TAG  = 'ssb-reminders-once';
+const READ_NAME = { toggles: 'alert settings', config: 'habits and reminders list', daily: 'today\u2019s ticks',
+                    health: 'health records', pool: 'water session', career: 'study record' };
+let _inSync = false;
+
+async function checkLogRead() {
+  try {
+    const c = await caches.open(NOTIF_STORE);
+    const r = await c.match(CHECKLOG_URL);
+    const a = r ? await r.json() : [];
+    return Array.isArray(a) ? a : [];
+  } catch (e) { return []; }
+}
+function whyText(f) {
+  if (f.why === 'offline') return 'no internet';
+  if (f.why === 'network') return 'the connection dropped';
+  if (f.why === 'timeout') return 'no answer in time';
+  if (f.why === 'http') return 'server error ' + f.code;
+  if (f.why === 'bad-data') return 'the data could not be understood';
+  return 'app error' + (f.code ? ' (' + f.code + ')' : '');
+}
+function sayList(a) { return a.length < 2 ? (a[0] || '') : a.slice(0, -1).join(', ') + ' and ' + a[a.length - 1]; }
+function capFirst(x) { return x.charAt(0).toUpperCase() + x.slice(1); }
+/* which alerts cannot be judged when these reads failed */
+function heldBy(fails, remUnknown) {
+  const bad = {}, out = [];
+  fails.forEach(f => { bad[f.read] = 1; });
+  if (bad.toggles) return ['all alerts'];
+  if (bad.config || bad.daily) out.push('habits');
+  if (bad.config || remUnknown) out.push('reminders');
+  if (bad.health || remUnknown) out.push('walks', 'blood test');
+  if (bad.config || bad.daily) out.push('daily summaries');
+  if (bad.daily) out.push('weekly review');
+  if (bad.pool) out.push('water');
+  if (bad.career) out.push('study');
+  return out;
+}
+/* one line per reason: "No internet: habits and reminders list, health records (3 tries)" */
+function failText(fails) {
+  const by = {};
+  fails.forEach(f => { const w = whyText(f); (by[w] = by[w] || []).push(f); });
+  return Object.keys(by).map(w => {
+    const m = by[w], tries = Math.max.apply(null, m.map(f => +f.tries || 1));
+    return capFirst(w) + ' while reading ' + sayList(m.map(f => READ_NAME[f.read] || f.read)) +
+      (tries > 1 ? ' (tried ' + tries + ' times)' : '') + '.';
+  }).join(' ');
+}
+async function askRecheck() {
+  if (_inSync) return true;                    /* the browser itself retries a failed sync */
+  try {
+    if (!self.registration.sync) return false;
+    await self.registration.sync.register(RECHECK_TAG);
+    return true;
+  } catch (e) { return false; }
+}
+/* Runs after every check. Decides the plain-words result, asks for a re-check
+   when reads failed, stores the entry. Never throws, never changes n. */
+let _logTurn = Promise.resolve();
+function finishCheck(reason, n, info) {   /* one at a time, so two checks ending together both keep their line */
+  return (_logTurn = _logTurn.then(() => finishCheckNow(reason, n, info)));
+}
+async function finishCheckNow(reason, n, info) {
+  try {
+    const np = info.np, fails = info.fails || [], again = info.recovered || [];
+    let p = null;
+    try { p = np ? await np221Policy(np) : null; } catch (e) {}
+    const st = (np && np.stats) || {}, muted = st.offN || 0;
+    const appErr = info.appError || (info.appErrors || [])[0] || '';
+    const res = n < 0 ? 'fail' : (fails.length || appErr || info.lpInvalid || st.unknown || st.showFail) ? 'part' : 'ok';
+    info.retryable = fails.length > 0;
+    info.recheck = info.retryable ? await askRecheck() : false;
+    const held = heldBy(fails, !!(p && p.remUnknown));
+    const say = [];
+    if (fails.length) {
+      say.push(failText(fails));
+      say.push(held[0] === 'all alerts' ? 'All alerts were held.' : 'On hold: ' + sayList(held) + '.');
+    }
+    if (info.lpInvalid) say.push('The water session record could not be understood, so water alerts were held.');
+    if (appErr) say.push('App error: ' + appErr + '. ' + (n < 0 ? 'All alerts were held.' : 'Some alerts were held.'));
+    if (n >= 0 && st.unknown && (info.ledgerBad || !fails.length)) say.push(info.ledgerBad ? 'The record of alerts already sent could not be read, so alerts were held to avoid repeats.'
+                                                      : 'An alert was held because its setting could not be confirmed.');
+    if (st.showFail) say.push('An alert was due but this device refused to show it. The next check tries again.');
+    if (n > 0) say.push(n + (n === 1 ? ' alert sent.' : ' alerts sent.'));
+    if (n >= 0 && p && p.quiet.invalid) say.push('The quiet-hours setting could not be read, so alerts were held.');
+    else if (n >= 0 && p && NP221.quiet(p, new Date())) say.push(p.quiet.start === p.quiet.end ? 'Quiet hours are on all day.' : 'Quiet hours until ' + t12(p.quiet.end) + '.');
+    else if (n >= 0 && muted) say.push(p && p.remDay && st.last === 'off' && st.lastCat === 'reminders'
+      ? 'An alert was due but held: Reminder alerts are not on for today until you open the app.'
+      : muted === 1 ? 'An alert was due but is switched off in Settings.' : muted + ' alerts were due but are switched off in Settings.');
+    else if (n === 0 && !st.unknown && !st.showFail && !appErr) say.push(fails.length ? 'Nothing else was due.' : 'Everything was checked. Nothing was due.');
+    if (again.length) say.push(capFirst(sayList(again.map(f => READ_NAME[f.read] || f.read))) + ' needed another try (' + whyText(again[0]) + ' at first).');
+    if (fails.length) say.push(info.recheck ? 'It will check again by itself when the connection is back.'
+      : reason === 'push' ? 'It keeps trying for about a minute, then checks again at the next server push.'
+      : 'It will check again at the next server push or when you open the app.');
+    info.say = say.join(' ');
+    info.res = res;
+
+    /* an old "could not check" notice is out of date once a check worked */
+    if (res === 'ok' && reason !== 'recheck') {   /* inside a push one notice must stay up, the push handler replaces it */
+      try { (await self.registration.getNotifications({ tag: KEEPALIVE_TAG })).forEach(x => { if (x.data && x.data.held) x.close(); }); } catch (e) {}
+    }
+
+    const e = { at: Date.now(), from: reason, res: res, sent: Math.max(0, n), say: info.say,
+      fails: fails.map(f => ({ read: f.read, why: f.why, code: f.code || '', tries: f.tries, ms: f.ms })), n: 1 };
+    if (appErr) e.err = appErr;
+    const a = await checkLogRead(), last = a[a.length - 1];
+    const same = last && !e.sent && !last.sent && last.res === e.res;
+    const near = last && e.at - (+last.to || +last.at) < 10 * 60000;   /* failures are only joined when close together, their times decide late sending */
+    if (same && (!fails.length || near) && (reason === 'message' && last.from === 'message' && last.say === e.say ||
+                 reason === 'recheck' && fails.length && (last.fails || []).length)) {
+      last.n = (+last.n || 1) + 1; last.to = e.at;
+    } else a.push(e);
+    const keep = a.slice(-CHECKLOG_MAX);
+    const c = await caches.open(NOTIF_STORE);
+    await c.put(CHECKLOG_URL, new Response(JSON.stringify(keep), { headers: { 'Content-Type': 'application/json' } }));
+    const cs = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    cs.forEach(x => x.postMessage({ type: 'CHECKLOG_RESULT', log: keep, sync: !!self.registration.sync }));
+  } catch (e) {}
+  return n;
+}
+
 /* v195: overlapping checks (page focus + visibility + push) run one after
    another; while one runs, all later requests share ONE follow-up run that
    starts after it, so it sees the ledger the first run wrote. */
@@ -1511,8 +1712,10 @@ function runCheckSerialDetailed(reason) {
   if (_checkNext) return _checkNext;
   if (!_checkRun) {
     const info = {};
-    _checkRun = runCheck(reason, info).catch(() => -1).then(n => ({ n: n, info: info }))
-      .finally(() => { _checkRun = null; });
+    _quickReads = reason === 'recheck';
+    _checkRun = runCheck(reason, info).catch(e => { info.appError = errText(e); return -1; })
+      .then(n => finishCheck(reason, n, info)).then(n => ({ n: n, info: info }))
+      .finally(() => { _checkRun = null; _quickReads = false; _held = {}; });
     return _checkRun;
   }
   _checkNext = _checkRun.then(() => { _checkNext = null; return runCheckSerialDetailed(reason); });
@@ -1521,30 +1724,45 @@ function runCheckSerialDetailed(reason) {
 function runCheckSerial(reason) { return runCheckSerialDetailed(reason).then(r => r.n); }
 
 async function runCheck(reason, info) {
+  info = info || {};
+  const start = new Date(), today = dayKey(start), readAt = Date.now();
+  const startMin = start.getHours() * 60 + start.getMinutes();
+  const studyTime = (d, m) => d.getDay() > 0 && d.getDay() < 6 && m >= 1200 && m <= 1230;
+  const readFailures = [], cf = [];
+  const [cfg, daily, health, toggles, career, lp] = await Promise.all([
+    getJSON(DB_ROOT + '/config', readFailures, 'config', true),
+    getJSON(DB_ROOT + '/daily_' + today, readFailures, 'daily', true),
+    getJSON(DB_ROOT + '/permanent/health', readFailures, 'health', true),
+    getJSON(DB_ROOT + '/lists/toggles', readFailures, 'toggles', true),
+    studyTime(start, startMin) ? getJSON(DB_ROOT + '/permanent/career', cf, 'career', true) : null,
+    lpRead(Date.now())
+  ]);
+  /* the clock is taken after the reads: with retries they can take half a minute */
   const now     = new Date();
   const nowMin  = now.getHours() * 60 + now.getMinutes();
-  const today   = dayKey(now);
   const abbr    = DAY_ABBR[now.getDay()];
-
-  const readFailures = [], readAt = Date.now();
-  const [cfg, daily, health, toggles] = await Promise.all([
-    getJSON(DB_ROOT + '/config', readFailures),
-    getJSON(DB_ROOT + '/daily_' + today, readFailures),
-    getJSON(DB_ROOT + '/permanent/health', readFailures),
-    getJSON(DB_ROOT + '/lists/toggles', readFailures)
-  ]);
+  if (dayKey(now) !== today && !info.again) { info.again = true; return runCheck(reason, info); }  /* midnight passed: read the new day */
+  const fails = readFailures.concat(cf, lp.fails || []), bad = {};
+  fails.forEach(f => { bad[f.read] = true; });
+  info.fails = fails;
+  info.recovered = (readFailures.recovered || []).concat(cf.recovered || [], (lp.fails || []).recovered || []);
+  info.lpInvalid = lp.state === 'invalid';
+  const appErr = e => { (info.appErrors = info.appErrors || []).push(errText(e)); };
   /* v221: this run's policy inputs travel with every delivery (no shared mutable policy);
      the local fireOnce/fireOnceLocked below shadow the globals so no path can skip the gate */
-  const np = np221Pack(toggles, daily, !readFailures.length, readAt);
-  if (info) info.np = np;
+  const np = np221Pack(toggles, daily, !bad.toggles, readAt, bad.daily);
+  _held = await heldSince();
+  info.np = np;
   const fireOnce = (tg, ti, bo, o) => np221FireOnce(tg, ti, bo, Object.assign({}, o, { np: np }));
   const fireOnceLocked = (tg, ti, bo, o) => np221FireOnceLocked(tg, ti, bo, Object.assign({}, o, { np: np }));
-  if (readFailures.length) return -1;
+  /* Without the settings nothing can be sent safely: a switch or quiet hours may forbid it. */
+  if (bad.toggles) return -1;
   await np221Prune(np);
-  if (!cfg && !daily) return 0;
+  if (!cfg && !daily && !bad.config && !bad.daily) return 0;
 
   const checks = (daily && daily.checks) || {};
   const led0   = await ledgerRead();
+  if (led0.bad && np.stats) np.stats.unknown = np.stats.ledgerBad = true;
   const fired0 = led0.day === today ? (led0.tags || {}) : {};
   let fired = 0;
 
@@ -1557,8 +1775,8 @@ async function runCheck(reason, info) {
 
   /* v228: water comes only from the Living Pool. Its read has its own failure
      list, so a pool problem holds water alerts and never blocks the others. */
-  const lp = await lpRead(now.getTime());
-  if (info) info.lp = { state: lp.state, why: lp.why || '', active: !!lp.session, sessionId: lp.session ? lp.session.id : null };
+  if (lp.session) { try { lp.sum = LPE.summary(lp.session, now.getTime()); } catch (e) { lp.state = 'invalid'; lp.why = 'summary'; lp.session = lp.sum = null; info.lpInvalid = true; } }
+  info.lp = { state: lp.state, why: lp.why || '', active: !!lp.session, sessionId: lp.session ? lp.session.id : null };
   const lpSum = lp.state === 'ok' ? lp.sum : null;
   const lpLive = !!(lpSum && lpSum.active);
 
@@ -1572,14 +1790,26 @@ async function runCheck(reason, info) {
       for (const s of sz) {
         if (s.kind !== 'lpw' && s.day !== today) continue; /* yesterday's snoozes die; pool drinks live by session + slot */
         if (s.at > now.getTime()) { keep.push(s); continue; }
-        let still = true;
-        if (s.kind === 'hab') still = (s.ids || []).some(id => checks[id] !== true);
-        if (s.kind === 'rem') still = (s.ids || []).some(id => rems.some(r => String(r.id) === String(id)));
+        /* v246: a snooze whose record could not be read waits for the next check */
+        if ((s.kind === 'hab' && (bad.daily || bad.config)) || (s.kind === 'rem' && bad.config) ||
+            (s.kind === 'walk' && bad.health) || (s.kind === 'lpw' && bad.pool)) { keep.push(s); continue; }
+        let still = true, names = null;
+        if (s.kind === 'hab') { const o = habits.filter(h => openHab(h) && (s.ids || []).some(id => String(h.id) === String(id))); still = o.length > 0; names = o.map(h => ({ id: String(h.id), name: h.name || 'Habit' })); }
+        if (s.kind === 'rem') { const o = rems.filter(r => (s.ids || []).some(id => String(r.id) === String(id))); still = o.length > 0; names = o.map(r => ({ id: String(r.id), name: r.title || 'Reminder' })); }
+        if (s.kind === 'walk') { const w = /^walk_(lunch|dinner)/.exec(String(s.base || '')); still = !w || asList(((health && health.walks) || {})[today]).indexOf(w[1]) < 0; }
         if (s.kind === 'wat') still = false;              /* v228: pre-pool water snoozes are not re-fired */
         let lpSl = null;
         if (s.kind === 'lpw') { lpSl = lpSnoozeSlot(s, lpLive ? lpSum : null); still = !!lpSl; }
         if (!still) continue;
-        const title = s.title, body = s.body, icon = s.icon, ml = s.ml, actions = s.actions, slot = s.slot, also = [];
+        let title = s.title, body = s.body, ids = s.ids, actions = s.actions;
+        const icon = s.icon, ml = s.ml, slot = s.slot, also = [];
+        if (names && names.length < (s.ids || []).length) {   /* part of the group is done: name only what is still open */
+          const m = /^sec_([a-z_]+?)(_sz\d+)*$/.exec(String(s.base || ''));
+          ids = names.map(x => x.id);
+          title = m ? (secName(m[1]) || m[1]) + ': ' + names.length + ' left' : andList(names.map(x => x.name));
+          body = m ? names.slice(0, 4).map(x => x.name).join(', ') + (names.length > 4 ? ' +' + (names.length - 4) + ' more' : '') : '';
+          actions = (actions || []).map(a => a.action === 'done' ? { action: 'done', title: doneLabel(names.length) } : a);
+        }
         let ok;
         if (s.kind === 'lpw') {                            /* amount as of now, same slot and session as the snoozed one */
           const a = lpDrinkAlert(lpSum, lpSl);
@@ -1587,7 +1817,7 @@ async function runCheck(reason, info) {
             Object.assign(a.opt, { sticky: s.sticky, gateTag: np221SnoozeTag(s) }));
         } else {
           ok = await fireOnceLocked(s.base + '_sz' + Math.floor(s.at / 60000), title, body,
-            { kind: s.kind, ids: s.ids, slot: slot, ml: ml, actions: actions, sticky: s.sticky, icon: icon, also: also,
+            { kind: s.kind, ids: ids, slot: slot, ml: ml, actions: actions, sticky: s.sticky, icon: icon, also: also,
               gateTag: np221SnoozeTag(s) });
         }
         if (ok) n++;
@@ -1596,7 +1826,7 @@ async function runCheck(reason, info) {
       await snzWrite(keep);
       return n;
     });
-  } catch (e) {}
+  } catch (e) { appErr(e); }
 
   /* --- 4a. reminders: name is the title, grouped when due together --- */
   try {
@@ -1634,10 +1864,10 @@ async function runCheck(reason, info) {
         if (ok) { fired++; const t = Date.now(); m.forEach(x => { fired0[tagOf(x)] = t; }); }
       }
     }
-  } catch (e) {}
+  } catch (e) { appErr(e); }
 
   /* --- 4b. timed habits, grouped; silent once ticked off --- */
-  try {
+  if (!bad.daily) try {
     const timed = habits.filter(h => openHab(h) && okTime(h.time))
       .map(h => ({ key: String(h.id), time: h.time, h: h }))
       .sort((a, b) => hhmmToMin(a.time) - hhmmToMin(b.time));
@@ -1664,10 +1894,10 @@ async function runCheck(reason, info) {
         if (ok) { fired++; const t = Date.now(); m.forEach(x => { fired0[tagOf(x)] = t; }); }
       }
     }
-  } catch (e) {}
+  } catch (e) { appErr(e); }
 
   /* --- 4b2. untimed sections: one nudge per section --- */
-  try {
+  if (!bad.daily) try {
     for (const sid of Object.keys(SECTION_NUDGE)) {
       const at = SECTION_NUDGE[sid];
       if (!inFirst(nowMin, at)) continue;
@@ -1681,7 +1911,7 @@ async function runCheck(reason, info) {
           actions: [{ action: 'done', title: doneLabel(open.length) }, { action: 'snz15', title: 'Snooze 15 min' }] });
       if (ok) fired++;
     }
-  } catch (e) {}
+  } catch (e) { appErr(e); }
 
   /* --- 4c. v228 hydration: due drinks of the ACTIVE Living Pool session only.
      Engine due windows never overlap, so at most one drink is due. --- */
@@ -1700,10 +1930,10 @@ async function runCheck(reason, info) {
         if (ok) fired++;
       }
     }
-  } catch (e) {}
+  } catch (e) { appErr(e); }
 
   /* --- 4d. post-meal walks + lipid retest --- */
-  try {
+  if (!bad.health) try {
     const walksToday = ((health && health.walks) || {})[today] || [];
     const WLK = [
       { k: 'lunch',  label: 'after lunch',  ping: '14:00' },
@@ -1729,10 +1959,10 @@ async function runCheck(reason, info) {
         if (ok) fired++;
       }
     }
-  } catch (e) {}
+  } catch (e) { appErr(e); }
 
   /* --- 4e. morning brief + evening wrap-up --- */
-  try {
+  if (!bad.daily) try {
     const tasksAll = asList(daily && daily.weeklyTasks);
     const tDays = t => Array.isArray(t && t.days) ? t.days : String((t && t.day) || '').split(',').map(s => s.trim()).filter(Boolean);
     const tDone = t => Array.isArray(t && t.doneDays) ? t.doneDays : (t && t.done ? tDays(t) : []);
@@ -1744,7 +1974,7 @@ async function runCheck(reason, info) {
     const ptsDone = allHab.filter(h => !openHab(h)).reduce((s, h) => s + ptsOf(h), 0);
     const plural = (n, w) => n + ' ' + w + (n === 1 ? '' : 's');
 
-    if (inFirst(nowMin, BRIEF_AT) && (openH.length || openTasks.length || rems.length)) {
+    if (!bad.config && inFirst(nowMin, BRIEF_AT) && (openH.length || openTasks.length || rems.length)) {
       const nextUp = openH.filter(h => okTime(h.time) && hhmmToMin(h.time) >= nowMin)
         .sort((a, b) => hhmmToMin(a.time) - hhmmToMin(b.time));
       const parts = [plural(openH.length, 'habit')];
@@ -1764,7 +1994,7 @@ async function runCheck(reason, info) {
       if (ok) fired++;
     }
 
-    if (inFirst(nowMin, WRAP_AT) && allHab.length && (openH.length || openTasks.length)) {
+    if (!bad.config && inFirst(nowMin, WRAP_AT) && allHab.length && (openH.length || openTasks.length)) {
       const doneN = allHab.length - openH.length;
       const left = openH.map(h => h.name).filter(Boolean);
       const lines = [];
@@ -1807,22 +2037,21 @@ async function runCheck(reason, info) {
         { kind: 'open', icon: 'tick', actions: [{ action: 'open', title: 'See summary' }] });
       if (ok) fired++;
     }
-  } catch (e) {}
+  } catch (e) { appErr(e); }
 
   /* --- 4g. v221 study nudge: weekdays 20:00-20:30, only when the dated career
      record was read successfully and shows no study today (read failure = skip) --- */
   try {
-    if (now.getDay() > 0 && now.getDay() < 6 && nowMin >= 1200 && nowMin <= 1230) {
-      const cf = [];
-      const career = await getJSON(DB_ROOT + '/permanent/career', cf);
-      if (!cf.length && career && typeof career === 'object' && NP221.studyDue(career, now) === true) {
+    if (studyTime(now, nowMin) && studyTime(start, startMin)) {
+      if (!bad.career && career && typeof career === 'object' && NP221.studyDue(career, now) === true) {
         const ok = await fireOnce('study_daily', 'Study time', 'No study hours logged today yet',
           { kind: 'study', icon: 'study', actions: [{ action: 'open', title: 'Open Career' }] });
         if (ok) fired++;
       }
     }
-  } catch (e) {}
+  } catch (e) { appErr(e); }
 
+  info.ledgerBad = !!np.stats.ledgerBad;
   return fired;
 }
 
@@ -1832,6 +2061,38 @@ async function runCheck(reason, info) {
    and check", which keeps the sender dead simple (no payload
    encryption required at all).
 ============================================================ */
+const LINGER_MS = 75000;   /* a closed-app push may run about 90 s before the browser stops it */
+function onlineOr(ms) {
+  return new Promise(done => {
+    let t;
+    const go = () => { clearTimeout(t); try { self.removeEventListener('online', go); } catch (e) {} done(); };
+    t = setTimeout(go, ms);
+    try { self.addEventListener('online', go); } catch (e) {}
+  });
+}
+async function keepTrying(r, until) {
+  while (r.info && r.info.retryable && until - Date.now() > 12000) {
+    await onlineOr(Math.min(12000, until - Date.now() - 10000));
+    r = await runCheckSerialDetailed('recheck');
+  }
+  return r;
+}
+async function quietNotice(r) {
+  let open = [];
+  try { open = (await self.registration.getNotifications()).filter(x => x.tag !== KEEPALIVE_TAG); } catch (e) {}
+  if (open.length) return;
+  const held = !!(r.info && r.info.res && r.info.res !== 'ok');
+  let body;
+  try { body = await np221Status(r.n, r.info && r.info.np, r.info); } catch (e) { body = 'Could not read alert settings, so alerts were held.'; }
+  try { await self.registration.showNotification('Second Brain', {
+    body: body + NP221_BROWSER_NOTE,
+    icon: ICON, badge: BADGE, tag: KEEPALIVE_TAG,
+    silent: true, requireInteraction: false,
+    actions: held ? [{ action: 'recheck', title: 'Check again' }] : [],
+    data: { held: held }
+  }); } catch (e) {}   /* a refused notice must not stop the retries */
+}
+
 self.addEventListener('push', event => {
   event.waitUntil((async () => {
     /* v221: a payload is only a wake-up. Its title/body are never shown, so a
@@ -1839,12 +2100,16 @@ self.addEventListener('push', event => {
     let payload = false;
     try { payload = !!(event.data && event.data.text && event.data.text()); } catch (e) { payload = true; }
 
-    const r = await runCheckSerialDetailed('push');
-    const n = r.n, np = r.info && r.info.np;
-    const muted = (np && np.stats && np.stats.muted) || 0;
-    await wakeLog(payload ? 'push-payload' : 'push', n,
-      (n < 0 ? 'could not check reminder data' : n === 0 ? (muted ? 'held ' + muted + ' by settings' : 'nothing shown') : 'fired ' + n) +
-      (payload ? ' (payload ignored)' : ''));
+    const t0 = Date.now();
+    let r = await runCheckSerialDetailed('push');
+    const note = async tag => {
+      const n = r.n, np = r.info && r.info.np;
+      const muted = (np && np.stats && np.stats.muted) || 0;
+      await wakeLog(tag, n,
+        (n < 0 ? 'could not check: ' + String((r.info && r.info.say) || 'app error').slice(0, 120) : n === 0 ? (muted ? 'held ' + muted + ' by settings' : 'nothing shown') : 'fired ' + n) +
+        (payload ? ' (payload ignored)' : ''));
+    };
+    await note(payload ? 'push-payload' : 'push');
 
     /* A push MUST leave a visible notification at the moment this
        handler settles, or Chrome posts its own "This site has been
@@ -1853,18 +2118,14 @@ self.addEventListener('push', event => {
        it replaces itself) stays visible, with an honest status. It is
        never closed inside this handler; fireOnce closes it when a real
        notification appears. */
-    let open = [];
-    try { open = (await self.registration.getNotifications()).filter(x => x.tag !== KEEPALIVE_TAG); } catch (e) {}
-    if (!open.length) {
-      let body;
-      try { body = await np221Status(n, np); } catch (e) { body = 'Could not read alert settings, so alerts were held.'; }
-      const lps = r.info && r.info.lp && r.info.lp.state;
-      if (n >= 0 && (lps === 'read-failed' || lps === 'invalid')) body += ' Water alerts held: the pool session could not be read.';
-      await self.registration.showNotification('Second Brain', {
-        body: body + NP221_BROWSER_NOTE,
-        icon: ICON, badge: BADGE, tag: KEEPALIVE_TAG,
-        silent: true, requireInteraction: false
-      });
+    await quietNotice(r);
+
+    /* v246: with the app closed the browser refuses to book a re-check, so stay
+       awake inside this push and try again for about a minute. */
+    if (r.info && r.info.retryable && !r.info.recheck) {
+      r = await keepTrying(r, t0 + LINGER_MS);
+      await note('push-recheck');
+      await quietNotice(r);
     }
   })());
 });
@@ -1935,7 +2196,15 @@ self.addEventListener('periodicsync', event => {
     event.waitUntil(runCheckSerial('periodicsync').then(n => wakeLog('periodicsync', n)));
 });
 self.addEventListener('sync', event => {
-  if (event.tag === 'ssb-reminders-once') event.waitUntil(runCheckSerial('sync'));
+  /* v246: asked for by finishCheck when a read failed. The browser fires it once the
+     phone is online; rejecting makes the browser itself try again a little later. */
+  if (event.tag === RECHECK_TAG) event.waitUntil((async () => {
+    let r;
+    _inSync = true;
+    try { r = await runCheckSerialDetailed('sync'); } finally { _inSync = false; }
+    await wakeLog('sync', r.n, r.info.retryable ? 'still could not check' : 're-checked after coming back online');
+    if (r.info.retryable) throw new Error('reads still failing, try again later');
+  })());
 });
 
 /* ============================================================
@@ -1965,6 +2234,8 @@ self.addEventListener('message', event => {
       const np = await np221Inputs();
       const r = await fireOnce(String(d.tag), d.title, d.body, { np: np });
       reply(Object.assign({ type: 'FIRE_RESULT', tag: String(d.tag) }, np221Result(r, np)));
+      if (r === true || np.fails.length || (np.stats && np.stats.showFail))
+        await finishCheck('message', r === true ? 1 : np.ok ? 0 : -1, { np: np, fails: np.fails });
     })());
     return;
   }
@@ -1979,6 +2250,10 @@ self.addEventListener('message', event => {
   if (d.type === 'WAKELOG') {
     event.waitUntil(wakeLogRead().then(a =>
       reply({ type: 'WAKELOG_RESULT', log: a })));
+    return;
+  }
+  if (d.type === 'CHECKLOG') {
+    event.waitUntil(checkLogRead().then(a => reply({ type: 'CHECKLOG_RESULT', log: a, sync: !!self.registration.sync })));
     return;
   }
   if (d.type === 'DIAG') {
@@ -2068,6 +2343,11 @@ self.addEventListener('notificationclick', event => {
   const act = event.action || '';
   const d = (n && n.data) || {};
   n.close();
+  /* v246: "Check again" on the quiet notice. Checks right here, the app stays closed. */
+  if (act === 'recheck') {
+    event.waitUntil(runCheckSerialDetailed('tap').then(quietNotice));
+    return;
+  }
   /* Snooze stays inside the worker: no window, no Firebase write. */
   const sm = /^snz(\d+)$/.exec(act);
   if (sm) { event.waitUntil(snoozeAdd(n, Math.min(180, +sm[1] || 15))); return; }
